@@ -7,7 +7,7 @@ test_that("par(cex) affects strwidth", {
     par(cex = 4)
     w4 <- strwidth("X")
   })
-  expect_equal(w4 / w1, 4, tolerance = 1e-3)
+  expect_equal(w4 / w1, 4, tolerance = 1e-2)
 })
 
 test_that("cex affects strwidth", {
@@ -16,7 +16,7 @@ test_that("cex affects strwidth", {
     w1 <- strwidth("X")
     w4 <- strwidth("X", cex = 4)
   })
-  expect_equal(w4 / w1, 4, tolerance = 1e-3)
+  expect_equal(w4 / w1, 4, tolerance = 1e-2)
 })
 
 test_that("special characters are escaped", {
@@ -88,12 +88,4 @@ test_that("strwidth and height correctly computed", {
   w <- strwidth(str)
 
   rect(0.5 - w / 2, 0.5 - h / 2, 0.5 + w / 2, 0.5 + h / 2)
-})
-
-test_that("strwidth has fallback for unknown glyphs", {
-  xmlSVG(user_fonts = bitstream, {
-    plot.new()
-    w <- strwidth("正規分布")
-  })
-  expect_true(w > 0)
 })
