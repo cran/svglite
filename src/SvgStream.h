@@ -3,6 +3,7 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <cstdio>
 #include <cpp11/protect.hpp>
 #include <cpp11/environment.hpp>
 #include <cpp11/strings.hpp>
@@ -15,12 +16,25 @@
 
 namespace svglite { namespace internal {
 
-template <typename T>
-void write_double(T& stream, double data) {
-  std::streamsize prec = stream.precision();
-  int newprec = std::fabs(data) >= 1 || data == 0. ? prec : std::ceil(-std::log10(std::fabs(data))) + 1;
-  newprec = newprec > UINT8_MAX ? UINT8_MAX : newprec;
-  stream << std::setprecision(newprec) << data << std::setprecision(prec);
+// Mirrors the old iostream-based formatting: std::fixed with precision 2 for
+// values >= 1 (and 0), and just enough decimals to keep one significant
+// digit for values < 1
+inline void write_double(std::string& buf, double data) {
+  int prec = 2;
+  double abs_data = std::fabs(data);
+  if (abs_data < 1 && data != 0.) {
+    prec = (int)std::ceil(-std::log10(abs_data)) + 1;
+    prec = prec > UINT8_MAX ? UINT8_MAX : prec;
+  }
+  char tmp[512];
+  int len = std::snprintf(tmp, sizeof(tmp), "%.*f", prec, data);
+  buf.append(tmp, len);
+}
+
+inline void write_int(std::string& buf, int data) {
+  char tmp[12];
+  int len = std::snprintf(tmp, sizeof(tmp), "%d", data);
+  buf.append(tmp, len);
 }
 
 }} // namespace svglite::internal
@@ -30,29 +44,37 @@ class SvgStream {
   std::unordered_set<std::string> clip_ids;
   bool clipping = false;
 
+  protected:
+  // All element output is accumulated here; subclasses flush it to their
+  // backing store (file, R string) as needed
+  std::string buffer_;
+
   public:
 
-  bool has_clip_id(std::string id) {
+  bool has_clip_id(const std::string& id) {
     return clip_ids.find(id) != clip_ids.end();
   }
   void set_clipping(bool clip) {
     clipping = clip;
   }
-  void add_clip_id(std::string id) {
+  void add_clip_id(const std::string& id) {
     clip_ids.insert(id);
   }
   void clear_clip_ids() {
     clip_ids.clear();
   }
+  void merge_clip_ids_from(SvgStream& other) {
+    clip_ids.insert(other.clip_ids.begin(), other.clip_ids.end());
+  }
   bool is_clipping() {return clipping;}
 
   virtual ~SvgStream() {};
 
-  virtual void write(int data) = 0;
-  virtual void write(double data) = 0;
-  virtual void write(const char* data) = 0;
-  virtual void write(const std::string& data) = 0;
-  virtual void write(char data) = 0;
+  void write(int data)                { svglite::internal::write_int(buffer_, data); }
+  void write(double data)             { svglite::internal::write_double(buffer_, data); }
+  void write(const char* data)        { buffer_.append(data); }
+  void write(const std::string& data) { buffer_.append(data); }
+  void write(char data)               { buffer_.push_back(data); }
   virtual bool is_file_stream() = 0;
 
   void put(char data) {
@@ -86,8 +108,6 @@ public:
 
     if (stream_.fail())
       cpp11::stop("cannot open stream %s", path.c_str());
-
-    stream_ << std::fixed << std::setprecision(2);
   }
 
   SvgStreamFile(const std::string& path, int pageno, bool _always_valid = false) : always_valid(_always_valid) {
@@ -103,21 +123,22 @@ public:
     stream_.open(file.c_str());
     if (stream_.fail())
       cpp11::stop("cannot open stream %s", buf);
-
-    stream_ << std::fixed << std::setprecision(2);
   }
 
-  void write(int data)            { stream_ << data; }
-  void write(double data)         { svglite::internal::write_double(stream_, data); }
-  void write(const char* data)    { stream_ << data; }
-  void write(char data)           { stream_ << data; }
-  void write(const std::string& data) { stream_ << data; }
   bool is_file_stream() {return true; }
+
+  void flush_buffer() {
+    if (!buffer_.empty()) {
+      stream_ << buffer_;
+      buffer_.clear();
+    }
+  }
 
   // Adding a final newline here creates problems on Windows when
   // seeking back to original position. So we only write the newline
   // in finish()
   void flush() {
+    flush_buffer();
     if (!always_valid) {
       return;
     }
@@ -139,6 +160,7 @@ public:
   void finish(bool close) {
     const auto compressor = cpp11::package("svglite")["create_svgz"];
 
+    flush_buffer();
     if (is_clipping()) {
       stream_ << "</g>\n";
     }
@@ -157,35 +179,51 @@ public:
 };
 
 
-class SvgStreamString : public SvgStream {
-  std::stringstream stream_;
-  cpp11::environment env_;
+// A plain in-memory stream used to buffer output while control is handed
+// back to R (e.g. when recording patterns, masks, clip paths, and groups).
+// The buffered output is only folded into the real stream once the R
+// callback has completed without error.
+class SvgStreamBuffer : public SvgStream {
 
 public:
-  SvgStreamString(cpp11::environment env): env_(env) {
-    stream_ << std::fixed << std::setprecision(2);
-    env_["is_closed"] = false;
+  SvgStreamBuffer() {
   }
 
-  void write(int data)                { stream_ << data; }
-  void write(double data)             { svglite::internal::write_double(stream_, data); }
-  void write(const char* data)        { stream_ << data; }
-  void write(char data)               { stream_ << data; }
-  void write(const std::string& data) { stream_ << data; }
   bool is_file_stream() {return false; }
 
   void flush() {
   }
 
   void finish(bool close) {
-    // When device is closed, stream_ will be destroyed, so we can no longer
-    // get the svg string from stream_. In this case, we save the final string
+  }
+
+  const std::string& str() {
+    return buffer_;
+  }
+};
+
+
+class SvgStreamString : public SvgStream {
+  cpp11::environment env_;
+
+public:
+  SvgStreamString(cpp11::environment env): env_(env) {
+    env_["is_closed"] = false;
+  }
+
+  bool is_file_stream() {return false; }
+
+  void flush() {
+  }
+
+  void finish(bool close) {
+    // When device is closed, buffer_ will be destroyed, so we can no longer
+    // get the svg string from buffer_. In this case, we save the final string
     // to the environment env, so that R can read from env$svg_string even
     // after device is closed.
     env_["is_closed"] = close;
 
-    stream_.flush();
-    std::string svgstr = stream_.str();
+    std::string svgstr = buffer_;
     // If the current svg is empty, we also make the string empty
     // Otherwise append "</svg>" to make it a valid SVG
     if(!svgstr.empty()) {
@@ -202,13 +240,22 @@ public:
       env_["svg_string"] = svgstr;
     }
 
-    // clear the stream
-    stream_.str(std::string());
-    stream_.clear();
+    // clear the buffer
+    buffer_.clear();
     clear_clip_ids();
   }
 
-  std::stringstream* string_src() {
-    return &stream_;
+  // Current SVG content, closed off so that it is valid XML
+  std::string get_content() {
+    std::string svgstr = buffer_;
+    // If the current svg is empty, we also make the string empty
+    // Otherwise append "</svg>" to make it a valid SVG
+    if (!svgstr.empty()) {
+      if (is_clipping()) {
+        svgstr.append("</g>\n");
+      }
+      svgstr.append("</g>\n</svg>");
+    }
+    return svgstr;
   }
 };

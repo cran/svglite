@@ -31,6 +31,7 @@ extern "C" {
 #include <textshaping.h>
 #include <string>
 #include <cstring>
+#include <cmath>
 #include <cstdint>
 #include <iomanip>
 #include <sstream>
@@ -41,7 +42,6 @@ extern "C" {
 
 #include "SvgStream.h"
 #include "utils.h"
-#include "tinyformat.h"
 
 typedef std::shared_ptr<SvgStream> SvgStreamPtr;
 
@@ -121,6 +121,90 @@ public:
   }
 };
 
+// Machinery for handing control back to R (when recording patterns, masks,
+// clip paths, and groups) without corrupting the device state if the R
+// callback errors or is interrupted.
+//
+// svg_eval_begin() snapshots the mutable device state and redirects output
+// to a temporary buffer. The R callback is run through svg_eval_run(), which
+// uses R_UnwindProtect so that the snapshot is restored on both normal and
+// non-local exits. On success, svg_eval_end() folds the buffered output into
+// the real stream; on error the buffer is discarded as the jump continues,
+// leaving the device exactly as it was before.
+
+struct SvgEvalState {
+  SVGDesc* svgd;
+  SvgStreamPtr real_stream;
+  SvgStreamPtr buffer;
+  SEXP expr;
+  bool is_recording_clip;
+  bool is_clipping;
+  std::string clipid;
+  double clipx0, clipx1, clipy0, clipy1;
+  int current_mask;
+};
+
+static SvgEvalState svg_eval_begin(SVGDesc* svgd) {
+  SvgEvalState s;
+  s.svgd = svgd;
+  s.real_stream = svgd->stream;
+  s.buffer.reset(new SvgStreamBuffer());
+  s.is_recording_clip = svgd->is_recording_clip;
+  s.is_clipping = svgd->is_clipping;
+  s.clipid = svgd->clipid;
+  s.clipx0 = svgd->clipx0;
+  s.clipx1 = svgd->clipx1;
+  s.clipy0 = svgd->clipy0;
+  s.clipy1 = svgd->clipy1;
+  s.current_mask = svgd->current_mask;
+  svgd->stream = s.buffer;
+  return s;
+}
+
+static void svg_eval_apply_snapshot(SvgEvalState* s) {
+  SVGDesc* svgd = s->svgd;
+  svgd->stream = s->real_stream;
+  svgd->is_recording_clip = s->is_recording_clip;
+  svgd->clipid = s->clipid;
+  svgd->clipx0 = s->clipx0;
+  svgd->clipx1 = s->clipx1;
+  svgd->clipy0 = s->clipy0;
+  svgd->clipy1 = s->clipy1;
+  svgd->current_mask = s->current_mask;
+  svgd->set_clipping(s->is_clipping);
+}
+
+// The cleanup runs on both normal and non-local exits; only the jump case
+// needs the snapshot restored (the normal exit path continues writing to the
+// buffer and calls svg_eval_end() instead)
+static void svg_eval_restore(void* data, Rboolean jump) {
+  if (!jump) {
+    return;
+  }
+  svg_eval_apply_snapshot(static_cast<SvgEvalState*>(data));
+}
+
+static SEXP svg_eval_invoke(void* data) {
+  SvgEvalState* s = static_cast<SvgEvalState*>(data);
+  SEXP R_fcall = PROTECT(Rf_lang1(s->expr));
+  SEXP res = Rf_eval(R_fcall, R_GlobalEnv);
+  UNPROTECT(1);
+  return res;
+}
+
+static void svg_eval_run(SvgEvalState* s, SEXP expr) {
+  s->expr = expr;
+  R_UnwindProtect(svg_eval_invoke, s, svg_eval_restore, s, NULL);
+}
+
+static void svg_eval_end(SvgEvalState* s) {
+  svg_eval_apply_snapshot(s);
+  SvgStreamBuffer* buffer = static_cast<SvgStreamBuffer*>(s->buffer.get());
+  s->real_stream->write(buffer->str());
+  s->real_stream->merge_clip_ids_from(*s->buffer);
+  s->real_stream->flush();
+}
+
 inline bool is_black(int col) {
   return (R_RED(col) == 0) && (R_GREEN(col) == 0) && (R_BLUE(col) == 0) &&
     (R_ALPHA(col) == 255);
@@ -178,9 +262,16 @@ static void png_memory_write(png_structp  png_ptr, png_bytep data, png_size_t le
   std::vector<uint8_t> *p = (std::vector<uint8_t>*)png_get_io_ptr(png_ptr);
   p->insert(p->end(), data, data + length);
 }
+// Upper bound on the number of pixels in an upscaled raster. Beyond this the
+// extra resolution is wasteful, and the allocation could be enormous
+const static size_t MAX_RASTER_PIXELS = 16777216;  // 4096 * 4096
+
 inline std::string raster_to_string(unsigned int *raster, int w, int h, double width, double height, bool interpolate) {
   h = h < 0 ? -h : h;
   w = w < 0 ? -w : w;
+  if (w == 0 || h == 0) {
+    return "";
+  }
   bool resize = false;
   int w_fac = 1, h_fac = 1;
   std::vector<unsigned int> raster_resize;
@@ -195,23 +286,32 @@ inline std::string raster_to_string(unsigned int *raster, int w, int h, double w
   }
 
   if (resize) {
-    int w_new = w * w_fac;
-    int h_new = h * h_fac;
+    // Clamp the upscale factors so the resized raster stays within sane
+    // bounds; the factors derive from user-controlled sizes and can overflow
+    // int or trigger huge allocations otherwise
+    size_t pixels = (size_t)w * w_fac * h * h_fac;
+    if (pixels > MAX_RASTER_PIXELS) {
+      double shrink = std::sqrt((double)MAX_RASTER_PIXELS / pixels);
+      w_fac = std::max(1, (int)(w_fac * shrink));
+      h_fac = std::max(1, (int)(h_fac * shrink));
+    }
+    size_t w_new = (size_t)w * w_fac;
+    size_t h_new = (size_t)h * h_fac;
     raster_resize.reserve(w_new * h_new);
+    std::vector<unsigned int> row;
+    row.reserve(w_new);
     for (int i = 0; i < h; ++i) {
+      row.clear();
       for (int j = 0; j < w; ++j) {
-        unsigned int val = raster[i * w + j];
-        for (int wrep = 0; wrep < w_fac; ++wrep) {
-          raster_resize.push_back(val);
-        }
+        row.insert(row.end(), w_fac, raster[i * w + j]);
       }
-      for (int hrep = 1; hrep < h_fac; ++hrep) {
-        raster_resize.insert(raster_resize.end(), raster_resize.end() - w_new, raster_resize.end());
+      for (int hrep = 0; hrep < h_fac; ++hrep) {
+        raster_resize.insert(raster_resize.end(), row.begin(), row.end());
       }
     }
     raster = raster_resize.data();
-    w = w_new;
-    h = h_new;
+    w = (int)w_new;
+    h = (int)h_new;
   }
 
   png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
@@ -239,7 +339,7 @@ inline std::string raster_to_string(unsigned int *raster, int w, int h, double w
   );
   std::vector<uint8_t*> rows(h);
   for (int y = 0; y < h; ++y) {
-    rows[y] = (uint8_t*)raster + y * w * 4;
+    rows[y] = (uint8_t*)raster + (size_t)y * w * 4;
   }
 
   std::vector<std::uint8_t> buffer;
@@ -291,7 +391,26 @@ inline std::string find_system_alias(const char* family,
   return out;
 }
 
-inline FontSettings get_font(const char* family, int face, cpp11::list user_aliases, cpp11::list system_aliases, std::string& family_name) {
+inline void check_font_api_version() {
+  // The ver2 wrappers resolve their entry points lazily through R_GetCCallable
+  // and would segfault on a NULL pointer if an older systemfonts/textshaping
+  // is loaded at runtime, so probe for them once and fail with a clear message
+  static bool checked = false;
+  if (checked) {
+    return;
+  }
+  if (R_GetCCallable("systemfonts", "locate_font_with_features2") == NULL ||
+      R_GetCCallable("systemfonts", "glyph_metrics2") == NULL ||
+      R_GetCCallable("textshaping", "ts_string_width2") == NULL ||
+      R_GetCCallable("textshaping", "ts_string_shape2") == NULL) {
+    cpp11::stop(
+      "This version of svglite requires newer versions of the systemfonts and textshaping packages. Please update them and restart R."
+    );
+  }
+  checked = true;
+}
+
+inline FontSettings2 get_font(const char* family, int face, cpp11::list user_aliases, cpp11::list system_aliases, std::string& family_name) {
   const char* fontfamily = family;
   if (is_symbol(face)) {
     fontfamily = "symbol";
@@ -305,18 +424,32 @@ inline FontSettings get_font(const char* family, int face, cpp11::list user_alia
 
   std::string user_alias = find_user_alias(fontfamily, user_aliases, face, "file");
   if (!user_alias.empty()) {
-    FontSettings result = {};
+    FontSettings2 result = {};
     std::strncpy(result.file, user_alias.c_str(), PATH_MAX);
+    result.file[PATH_MAX] = '\0';
     result.index = 0;
     result.n_features = 0;
     family_name = find_user_alias(fontfamily, user_aliases, face, "name");
     return result;
   }
 
-  FontSettings font = locate_font_with_features(fontfamily, is_italic(face), is_bold(face));
+  // Font matching may return variable font axis settings which we let travel
+  // through metrics and shaping
+  FontSettings2 font = systemfonts::ver2::locate_font(
+    fontfamily,
+    is_italic(face) ? 1.0 : 0.0,
+    is_bold(face) ? 700.0 : 400.0,
+    0.0,
+    NULL,
+    NULL,
+    0
+  );
   family_name.resize(100);
-  if (get_font_family(font.file, font.index, &family_name[0], 100)) {
-    family_name.erase(family_name.find('\0'));
+  if (systemfonts::ver2::get_font_family(font, &family_name[0], 100)) {
+    size_t nul = family_name.find('\0');
+    if (nul != std::string::npos) {
+      family_name.erase(nul);
+    }
   }
   return font;
 }
@@ -366,6 +499,20 @@ inline void write_style_end(SvgStreamPtr stream) {
   (*stream) << "'";
 }
 
+// Writing #RRGGBB hex colors
+inline void write_hex_col(SvgStreamPtr stream, int col) {
+  const static char hex[] = "0123456789ABCDEF";
+  char buf[7];
+  buf[0] = hex[(R_RED(col) >> 4) & 15];
+  buf[1] = hex[R_RED(col) & 15];
+  buf[2] = hex[(R_GREEN(col) >> 4) & 15];
+  buf[3] = hex[R_GREEN(col) & 15];
+  buf[4] = hex[(R_BLUE(col) >> 4) & 15];
+  buf[5] = hex[R_BLUE(col) & 15];
+  buf[6] = '\0';
+  (*stream) << buf;
+}
+
 // Writing style attributes related to colors
 inline void write_style_col(SvgStreamPtr stream, const char* attr, int col) {
   int alpha = R_ALPHA(col);
@@ -373,7 +520,9 @@ inline void write_style_col(SvgStreamPtr stream, const char* attr, int col) {
     (*stream) << attr << ": none;";
     return;
   } else {
-    (*stream) << tfm::format("%s: #%02X%02X%02X;", attr, R_RED(col), R_GREEN(col), R_BLUE(col));
+    (*stream) << attr << ": #";
+    write_hex_col(stream, col);
+    stream->put(';');
     if (alpha != 255)
       (*stream) << ' ' << attr << "-opacity: " << alpha / 255.0 << ';';
   }
@@ -530,7 +679,7 @@ void svg_metric_info(int c, const pGEcontext gc, double* ascent,
   }
 
   std::string family_name;
-  FontSettings font = get_font(
+  FontSettings2 font = get_font(
     gc->fontfamily,
     gc->fontface,
     svgd->user_aliases,
@@ -538,10 +687,9 @@ void svg_metric_info(int c, const pGEcontext gc, double* ascent,
     family_name
   );
 
-  int error = glyph_metrics(
+  int error = systemfonts::ver2::glyph_metrics(
     c,
-    font.file,
-    font.index,
+    font,
     gc->ps * gc->cex * svgd->scaling,
     1e4,
     ascent,
@@ -564,6 +712,7 @@ void svg_clip(double x0, double x1, double y0, double y1, pDevDesc dd) {
   if (!svgd->is_inited) {
     return;
   }
+
   SvgStreamPtr stream = svgd->stream;
 
   double xmin = std::min(x0, x1);
@@ -578,13 +727,14 @@ void svg_clip(double x0, double x1, double y0, double y1, pDevDesc dd) {
       std::abs(ymax - svgd->clipy1) < 0.01)
     return;
 
-  std::ostringstream s;
-  s << std::fixed << std::setprecision(2);
-  s << dbl_format(xmin) << "|" << dbl_format(xmax) << "|" <<
-    dbl_format(ymin) << "|" << dbl_format(ymax);
-  std::string str = s.str();
-  const std::uint8_t* buffer = reinterpret_cast<const std::uint8_t*>(str.data());
-  std::string clipid = base64_encode(buffer, str.size());
+  // Same formatting as std::fixed with precision 2 (used historically)
+  char clip_buf[160];
+  int clip_len = std::snprintf(
+    clip_buf, sizeof(clip_buf), "%.2f|%.2f|%.2f|%.2f",
+    dbl_format(xmin), dbl_format(xmax), dbl_format(ymin), dbl_format(ymax)
+  );
+  const std::uint8_t* buffer = reinterpret_cast<const std::uint8_t*>(clip_buf);
+  std::string clipid = base64_encode(buffer, clip_len);
 
   svgd->clipid = clipid;
   svgd->clipx0 = xmin;
@@ -828,7 +978,7 @@ double svg_strwidth(const char *str, const pGEcontext gc, pDevDesc dd) {
   SVGDesc *svgd = (SVGDesc*) dd->deviceSpecific;
 
   std::string family_name;
-  FontSettings font = get_font(
+  FontSettings2 font = get_font(
     gc->fontfamily,
     gc->fontface,
     svgd->user_aliases,
@@ -837,7 +987,7 @@ double svg_strwidth(const char *str, const pGEcontext gc, pDevDesc dd) {
   );
 
   double width = 0.0;
-  int error = textshaping::string_width(
+  int error = textshaping::ver2::string_width(
     str,
     font,
     gc->ps * gc->cex * svgd->scaling,
@@ -932,7 +1082,7 @@ void svg_text(double x, double y, const char *str, double rot,
   SvgStreamPtr stream = svgd->stream;
 
   std::string family_name;
-  FontSettings font = get_font(
+  FontSettings2 font = get_font(
     gc->fontfamily,
     gc->fontface,
     svgd->user_aliases,
@@ -945,9 +1095,9 @@ void svg_text(double x, double y, const char *str, double rot,
     std::vector<uint32_t> id_buffer;
     std::vector<int> cluster_buffer;
     std::vector<unsigned int> font_buffer;
-    std::vector<FontSettings> fallback_buffer;
+    std::vector<FontSettings2> fallback_buffer;
     std::vector<double> scaling_buffer;
-    int err = textshaping::string_shape(
+    int err = textshaping::ver2::string_shape(
       str,
       font,
       gc->ps * gc->cex * svgd->scaling,
@@ -962,7 +1112,7 @@ void svg_text(double x, double y, const char *str, double rot,
     if (err == 0) {
       double x_adj = 0;
       if (hadj != 0) {
-        textshaping::string_width(
+        textshaping::ver2::string_width(
           str,
           font,
           gc->ps * gc->cex * svgd->scaling,
@@ -989,11 +1139,10 @@ void svg_text(double x, double y, const char *str, double rot,
       for (size_t i = 0; i < loc_buffer.size(); ++i) {
         mat_mult(transform, 1.0, 0.0, 0.0, 1.0, loc_buffer[i].x, loc_buffer[i].y);
         bool no_outline = true;
-        (*stream) << get_glyph_path(
+        (*stream) << systemfonts::ver2::get_glyph_path(
           id_buffer[i],
           transform,
-          fallback_buffer[font_buffer[i]].file,
-          fallback_buffer[font_buffer[i]].index,
+          fallback_buffer[font_buffer[i]],
           gc->ps * gc->cex * svgd->scaling,
           &no_outline
         );
@@ -1009,8 +1158,10 @@ void svg_text(double x, double y, const char *str, double rot,
     write_attr_dbl(stream, "x", x);
     write_attr_dbl(stream, "y", y);
   } else {
-    (*stream) << tfm::format(" transform='translate(%0.2f,%0.2f) rotate(%0.0f)'",
+    char buf[100];
+    std::snprintf(buf, sizeof(buf), " transform='translate(%.2f,%.2f) rotate(%.2f)'",
       x, y, -1.0 * rot);
+    (*stream) << buf;
   }
 
   double fontsize = gc->cex * gc->ps;
@@ -1025,7 +1176,19 @@ void svg_text(double x, double y, const char *str, double rot,
   write_style_begin(stream);
   write_style_fontsize(stream, fontsize * svgd->scaling, true);
 
-  int weight = get_font_weight(font.file, font.index);
+  // When the weight is set through a variation axis the axis setting takes
+  // precedence, and get_font_weight() may report the font's internal clamped
+  // value rather than a CSS weight, so we leave font-weight out
+  bool has_wght_axis = false;
+  for (int i = 0; i < font.n_axes; ++i) {
+    if (font.coords[i] != 0 &&
+        font.axes[i] == (int) (((uint32_t)'w' << 24) | ((uint32_t)'g' << 16) | ((uint32_t)'h' << 8) | (uint32_t)'t')) {
+      has_wght_axis = true;
+      break;
+    }
+  }
+
+  int weight = has_wght_axis ? 400 : systemfonts::ver2::get_font_weight(font);
 
   if (weight != 400) {
     if (weight == 700) {
@@ -1052,6 +1215,37 @@ void svg_text(double x, double y, const char *str, double rot,
       feature += font.features[i].feature[3];
       (*stream) << "\"" << feature << "\" " << font.features[i].setting;
       (*stream) << (i == font.n_features - 1 ? ";" : ",");
+    }
+  }
+
+  // Reflect any variable font axis settings from font matching so that the
+  // rendered text matches the metrics used during layout
+  if (font.n_axes > 0) {
+    // 0 is not a valid CSS value for the wght and wdth axes; matching uses it
+    // to signal "unset", so we drop these axes from the output
+    const int wght_tag = (int) (((uint32_t)'w' << 24) | ((uint32_t)'g' << 16) | ((uint32_t)'h' << 8) | (uint32_t)'t');
+    const int wdth_tag = (int) (((uint32_t)'w' << 24) | ((uint32_t)'d' << 16) | ((uint32_t)'t' << 8) | (uint32_t)'h');
+    bool first_axis = true;
+    for (int i = 0; i < font.n_axes; ++i) {
+      int tag = font.axes[i];
+      if (font.coords[i] == 0 && (tag == wght_tag || tag == wdth_tag)) {
+        continue;
+      }
+      if (first_axis) {
+        (*stream) << " font-variation-settings: ";
+        first_axis = false;
+      } else {
+        (*stream) << ", ";
+      }
+      std::string axis(4, ' ');
+      axis[0] = (char)((tag >> 24) & 0xFF);
+      axis[1] = (char)((tag >> 16) & 0xFF);
+      axis[2] = (char)((tag >> 8) & 0xFF);
+      axis[3] = (char)(tag & 0xFF);
+      (*stream) << "\"" << axis << "\" " << font.coords[i] / 65536.0;
+    }
+    if (!first_axis) {
+      (*stream) << ";";
     }
   }
 
@@ -1109,7 +1303,9 @@ void svg_raster(unsigned int *raster, int w, int h,
   }
 
   if( rot != 0 ){
-    (*stream) << tfm::format(" transform='rotate(%0.0f,%.2f,%.2f)'", -1.0 * rot, x, y);
+    char buf[100];
+    std::snprintf(buf, sizeof(buf), " transform='rotate(%.2f,%.2f,%.2f)'", -1.0 * rot, x, y);
+    (*stream) << buf;
   }
 
   (*stream) << " xlink:href='data:image/png;base64," << base64_str << '\'';
@@ -1129,6 +1325,9 @@ SEXP svg_set_pattern(SEXP pattern, pDevDesc dd) {
 
 #if R_GE_version >= 13
 
+  // Buffer output and snapshot device state so that an error in the tiling
+  // pattern's R callback leaves the device untouched
+  SvgEvalState s = svg_eval_begin(svgd);
   SvgStreamPtr stream = svgd->stream;
   std::string extend = "spreadMethod=";
 
@@ -1152,7 +1351,7 @@ SEXP svg_set_pattern(SEXP pattern, pDevDesc dd) {
     case R_GE_patternExtendNone: ;
     case R_GE_patternExtendPad: extend += "'pad'"; break;
     case R_GE_patternExtendReflect: extend += "'reflect'"; break;
-    case R_GE_patternExtendRepeat: extend += "'repeat"; break;
+    case R_GE_patternExtendRepeat: extend += "'repeat'"; break;
     }
     (*stream) << "<linearGradient id='pat-" << key << "' gradientUnits='userSpaceOnUse' " << extend;
     write_attr_dbl(stream, "x1", R_GE_linearGradientX1(pattern));
@@ -1163,8 +1362,9 @@ SEXP svg_set_pattern(SEXP pattern, pDevDesc dd) {
     for (int i = 0; i < R_GE_linearGradientNumStops(pattern); ++i) {
       int col = R_GE_linearGradientColour(pattern, i);
       (*stream) << "  <stop offset='" << R_GE_linearGradientStop(pattern, i);
-      (*stream) << tfm::format("' stop-color='#%02X%02X%02X'", R_RED(col), R_GREEN(col), R_BLUE(col));
-      (*stream) << " stop-opacity='" << double(R_ALPHA(col))/255.0 << "'/>\n";
+      (*stream) << "' stop-color='#";
+      write_hex_col(stream, col);
+      (*stream) << "' stop-opacity='" << double(R_ALPHA(col))/255.0 << "'/>\n";
     }
     (*stream) << "</linearGradient>\n";
     break;
@@ -1173,7 +1373,7 @@ SEXP svg_set_pattern(SEXP pattern, pDevDesc dd) {
     case R_GE_patternExtendNone: ;
     case R_GE_patternExtendPad: extend += "'pad'"; break;
     case R_GE_patternExtendReflect: extend += "'reflect'"; break;
-    case R_GE_patternExtendRepeat: extend += "'repeat"; break;
+    case R_GE_patternExtendRepeat: extend += "'repeat'"; break;
     }
     (*stream) << "<radialGradient id='pat-" << key << "' gradientUnits='userSpaceOnUse' " << extend;
     write_attr_dbl(stream, "fx", R_GE_radialGradientCX1(pattern));
@@ -1186,8 +1386,9 @@ SEXP svg_set_pattern(SEXP pattern, pDevDesc dd) {
     for (int i = 0; i < R_GE_radialGradientNumStops(pattern); ++i) {
       int col = R_GE_radialGradientColour(pattern, i);
       (*stream) << "  <stop offset='" << R_GE_radialGradientStop(pattern, i);
-      (*stream) << tfm::format("' stop-color='#%02X%02X%02X'", R_RED(col), R_GREEN(col), R_BLUE(col));
-      (*stream) << " stop-opacity='" << double(R_ALPHA(col))/255.0 << "'/>\n";
+      (*stream) << "' stop-color='#";
+      write_hex_col(stream, col);
+      (*stream) << "' stop-opacity='" << double(R_ALPHA(col))/255.0 << "'/>\n";
     }
     (*stream) << "</radialGradient>\n";
     break;
@@ -1203,9 +1404,7 @@ SEXP svg_set_pattern(SEXP pattern, pDevDesc dd) {
     int old_mask = svgd->current_mask;
     svgd->current_mask = -1;
 
-    SEXP R_fcall = PROTECT(Rf_lang1(R_GE_tilingPatternFunction(pattern)));
-    Rf_eval(R_fcall, R_GlobalEnv);
-    UNPROTECT(1);
+    svg_eval_run(&s, R_GE_tilingPatternFunction(pattern));
 
     svgd->current_mask = old_mask;
 
@@ -1222,15 +1421,13 @@ SEXP svg_set_pattern(SEXP pattern, pDevDesc dd) {
   // Resume old clipping if it was happening
   if (was_clipping) {
     (*stream) << "<g";
-    svgd->clipid = old_clipid;
-    svgd->clipx0 = clipx0;
-    svgd->clipx1 = clipx1;
-    svgd->clipy0 = clipy0;
-    svgd->clipy1 = clipy1;
-    write_attr_clip(stream, svgd->clipid);
+    write_attr_clip(stream, old_clipid);
     (*stream) << ">\n";
-    svgd->set_clipping(true);
   }
+
+  // Restore the snapshotted state and fold the buffered output into the
+  // real stream
+  svg_eval_end(&s);
 
 #endif
 
@@ -1270,6 +1467,9 @@ SEXP svg_set_clip_path(SEXP path, SEXP ref, pDevDesc dd) {
     }
   }
 
+  // Buffer output and snapshot device state so that an error in the clip
+  // path's R callback leaves the device untouched
+  SvgEvalState s = svg_eval_begin(svgd);
   SvgStreamPtr stream = svgd->stream;
   if (svgd->is_clipping) {
     (*stream) << "</g>\n";
@@ -1291,9 +1491,7 @@ SEXP svg_set_clip_path(SEXP path, SEXP ref, pDevDesc dd) {
 
     svgd->is_recording_clip = true;
 
-    SEXP R_fcall = PROTECT(Rf_lang1(path));
-    Rf_eval(R_fcall, R_GlobalEnv);
-    UNPROTECT(1);
+    svg_eval_run(&s, path);
 
     svgd->is_recording_clip = false;
 
@@ -1307,15 +1505,21 @@ SEXP svg_set_clip_path(SEXP path, SEXP ref, pDevDesc dd) {
     svgd->clip_cache.insert(key);
   }
 
-  svgd->clipid = "-" + std::to_string(key);
+  std::string new_clipid = "-" + std::to_string(key);
+
+  (*stream) << "<g";
+  write_attr_clip(stream, new_clipid);
+  (*stream) << ">\n";
+
+  // Restore the snapshotted state and fold the buffered output into the
+  // real stream, then apply the new clipping state
+  svg_eval_end(&s);
+
+  svgd->clipid = new_clipid;
   svgd->clipx0 = 0;
   svgd->clipx1 = 0;
   svgd->clipy0 = 0;
   svgd->clipy1 = 0;
-
-  (*stream) << "<g";
-  write_attr_clip(stream, svgd->clipid);
-  (*stream) << ">\n";
   svgd->set_clipping(true);
 
   return Rf_ScalarInteger(key);
@@ -1359,19 +1563,18 @@ SEXP svg_set_mask(SEXP path, SEXP ref, pDevDesc dd) {
     }
   }
 
-  SvgStreamPtr stream = svgd->stream;
-
   auto mask_cache_iter = svgd->mask_cache.find(key);
   // Check if path exists
   if (mask_cache_iter == svgd->mask_cache.end()) {
 
-    // Cache current clipping and break out of clipping group
+    // Buffer output and snapshot device state so that an error in the mask's
+    // R callback leaves the device untouched
+    SvgEvalState s = svg_eval_begin(svgd);
+    SvgStreamPtr stream = svgd->stream;
+
+    // Break out of clipping group if it was happening
     bool was_clipping = svgd->is_clipping;
     std::string old_clipid = svgd->clipid;
-    double clipx0 = svgd->clipx0;
-    double clipx1 = svgd->clipx1;
-    double clipy0 = svgd->clipy0;
-    double clipy1 = svgd->clipy1;
     if (was_clipping) {
       (*stream) << "</g>\n";
     }
@@ -1388,9 +1591,7 @@ SEXP svg_set_mask(SEXP path, SEXP ref, pDevDesc dd) {
     (*stream) << "  <mask id='mask-" << key << "' style='mask-type:alpha'>\n";
 #endif
 
-    SEXP R_fcall = PROTECT(Rf_lang1(path));
-    Rf_eval(R_fcall, R_GlobalEnv);
-    UNPROTECT(1);
+    svg_eval_run(&s, path);
 
     // Clipping may have happened above. End it before terminating mask
     if (svgd->is_clipping) {
@@ -1403,15 +1604,13 @@ SEXP svg_set_mask(SEXP path, SEXP ref, pDevDesc dd) {
     // Resume old clipping if it was happening
     if (was_clipping) {
       (*stream) << "<g";
-      svgd->clipid = old_clipid;
-      svgd->clipx0 = clipx0;
-      svgd->clipx1 = clipx1;
-      svgd->clipy0 = clipy0;
-      svgd->clipy1 = clipy1;
-      write_attr_clip(stream, svgd->clipid);
+      write_attr_clip(stream, old_clipid);
       (*stream) << ">\n";
-      svgd->set_clipping(true);
     }
+
+    // Restore the snapshotted state and fold the buffered output into the
+    // real stream
+    svg_eval_end(&s);
 
     svgd->mask_cache.insert(key);
   }
@@ -1476,7 +1675,6 @@ inline std::string composite_operator(int op) {
 
 SEXP svg_define_group(SEXP source, int op, SEXP destination, pDevDesc dd) {
   SVGDesc *svgd = (SVGDesc*) dd->deviceSpecific;
-  SvgStreamPtr stream = svgd->stream;
 
   int key = -1;
 
@@ -1484,14 +1682,14 @@ SEXP svg_define_group(SEXP source, int op, SEXP destination, pDevDesc dd) {
   key = svgd->group_cache_next_id;
   svgd->group_cache_next_id++;
 
-  // Cache current clipping and break out of clipping group
+  // Buffer output and snapshot device state so that an error in the group's
+  // R callbacks leaves the device untouched
+  SvgEvalState s = svg_eval_begin(svgd);
+  SvgStreamPtr stream = svgd->stream;
+
+  // Break out of clipping group if it was happening
   bool was_clipping = svgd->is_clipping;
   std::string old_clipid = svgd->clipid;
-  double clipx0 = svgd->clipx0;
-  double clipx1 = svgd->clipx1;
-  double clipy0 = svgd->clipy0;
-  double clipy1 = svgd->clipy1;
-  int temp_mask = svgd->current_mask;
   svgd->current_mask = -1;
   if (was_clipping) {
     (*stream) << "</g>\n";
@@ -1515,9 +1713,7 @@ SEXP svg_define_group(SEXP source, int op, SEXP destination, pDevDesc dd) {
   (*stream) << "  <g id='group-" << key << (is_simple ? "'" : "' style='isolation:isolate;'") << ">\n";
 
   if (destination != R_NilValue) {
-    SEXP R_fcall = PROTECT(Rf_lang1(destination));
-    Rf_eval(R_fcall, R_GlobalEnv);
-    UNPROTECT(1);
+    svg_eval_run(&s, destination);
 
     // Clipping may have happened above. End it before terminating mask
     if (svgd->is_clipping) {
@@ -1530,9 +1726,7 @@ SEXP svg_define_group(SEXP source, int op, SEXP destination, pDevDesc dd) {
     if (!is_simple) {
       (*stream) << "  <g style='mix-blend-mode:" << blend_op << ";'>\n";
     }
-    SEXP R_fcall1 = PROTECT(Rf_lang1(source));
-    Rf_eval(R_fcall1, R_GlobalEnv);
-    UNPROTECT(1);
+    svg_eval_run(&s, source);
     // Clipping may have happened above. End it before terminating mask
     if (svgd->is_clipping) {
       (*stream) << "</g>\n";
@@ -1551,16 +1745,13 @@ SEXP svg_define_group(SEXP source, int op, SEXP destination, pDevDesc dd) {
   // Resume old clipping if it was happening
   if (was_clipping) {
     (*stream) << "<g";
-    svgd->clipid = old_clipid;
-    svgd->clipx0 = clipx0;
-    svgd->clipx1 = clipx1;
-    svgd->clipy0 = clipy0;
-    svgd->clipy1 = clipy1;
-    write_attr_clip(stream, svgd->clipid);
+    write_attr_clip(stream, old_clipid);
     (*stream) << ">\n";
-    svgd->set_clipping(true);
   }
-  svgd->current_mask = temp_mask;
+
+  // Restore the snapshotted state (including the old mask) and fold the
+  // buffered output into the real stream
+  svg_eval_end(&s);
 
   svgd->group_cache.insert(key);
 #endif
@@ -1586,7 +1777,14 @@ void svg_use_group(SEXP ref, SEXP trans, pDevDesc dd) {
   }
 
   bool has_transform = trans != R_NilValue;
+  bool has_mask = svgd->current_mask >= 0;
   if (has_transform) {
+	// Separate mask onto a wrapper so it resolves in parent coordinate space.
+    if (has_mask) {
+      (*stream) << "  <g";
+      write_attr_mask(stream, svgd->current_mask);
+      (*stream) << ">\n";
+    }
     (*stream) << "  <g style='transform:matrix(" <<
       REAL(trans)[0] << "," <<
       REAL(trans)[3] << "," <<
@@ -1594,12 +1792,15 @@ void svg_use_group(SEXP ref, SEXP trans, pDevDesc dd) {
       REAL(trans)[4] << "," <<
       REAL(trans)[2] << "," <<
       REAL(trans)[5] << ");'>\n";
-  }
-
-  (*stream) << "  <use href='#group-" << key << "' />\n";
-
-  if (has_transform) {
+    (*stream) << "  <use href='#group-" << key << "' />\n";
     (*stream) << "  </g>\n";
+    if (has_mask) {
+      (*stream) << "  </g>\n";
+    }
+  } else {
+    (*stream) << "  <use href='#group-" << key << "'";
+    write_attr_mask(stream, svgd->current_mask);
+    (*stream) << " />\n";
   }
 
   return;
@@ -1627,6 +1828,9 @@ void svg_stroke(SEXP path, const pGEcontext gc, pDevDesc dd) {
   }
   SVGDesc *svgd = (SVGDesc*) dd->deviceSpecific;
 
+  // Buffer output and snapshot device state so that an error in the path's
+  // R callback leaves the device untouched
+  SvgEvalState s = svg_eval_begin(svgd);
   SvgStreamPtr stream = svgd->stream;
 
   // Create path data
@@ -1638,13 +1842,12 @@ void svg_stroke(SEXP path, const pGEcontext gc, pDevDesc dd) {
   bool tmp_rec_clip = svgd->is_recording_clip;
   svgd->is_recording_clip = true;
 
-  SEXP R_fcall = PROTECT(Rf_lang1(path));
-  Rf_eval(R_fcall, R_GlobalEnv);
-  UNPROTECT(1);
+  svg_eval_run(&s, path);
 
   svgd->is_recording_clip = tmp_rec_clip;
 
-  if (svgd->is_recording_clip) {
+  if (tmp_rec_clip) {
+    svg_eval_end(&s);
     return;
   }
 
@@ -1656,7 +1859,7 @@ void svg_stroke(SEXP path, const pGEcontext gc, pDevDesc dd) {
   write_style_end(stream);
 
   (*stream) << " />\n";
-  stream->flush();
+  svg_eval_end(&s);
 }
 
 void svg_fill(SEXP path, int rule, const pGEcontext gc, pDevDesc dd) {
@@ -1665,6 +1868,9 @@ void svg_fill(SEXP path, int rule, const pGEcontext gc, pDevDesc dd) {
   }
   SVGDesc *svgd = (SVGDesc*) dd->deviceSpecific;
 
+  // Buffer output and snapshot device state so that an error in the path's
+  // R callback leaves the device untouched
+  SvgEvalState s = svg_eval_begin(svgd);
   SvgStreamPtr stream = svgd->stream;
 
   // Create path data
@@ -1676,13 +1882,12 @@ void svg_fill(SEXP path, int rule, const pGEcontext gc, pDevDesc dd) {
   bool tmp_rec_clip = svgd->is_recording_clip;
   svgd->is_recording_clip = true;
 
-  SEXP R_fcall = PROTECT(Rf_lang1(path));
-  Rf_eval(R_fcall, R_GlobalEnv);
-  UNPROTECT(1);
+  svg_eval_run(&s, path);
 
   svgd->is_recording_clip = tmp_rec_clip;
 
-  if (svgd->is_recording_clip) {
+  if (tmp_rec_clip) {
+    svg_eval_end(&s);
     return;
   }
 
@@ -1699,7 +1904,7 @@ void svg_fill(SEXP path, int rule, const pGEcontext gc, pDevDesc dd) {
   write_style_end(stream);
 
   (*stream) << " />\n";
-  stream->flush();
+  svg_eval_end(&s);
 }
 
 void svg_fill_stroke(SEXP path, int rule, const pGEcontext gc, pDevDesc dd) {
@@ -1708,6 +1913,9 @@ void svg_fill_stroke(SEXP path, int rule, const pGEcontext gc, pDevDesc dd) {
   }
   SVGDesc *svgd = (SVGDesc*) dd->deviceSpecific;
 
+  // Buffer output and snapshot device state so that an error in the path's
+  // R callback leaves the device untouched
+  SvgEvalState s = svg_eval_begin(svgd);
   SvgStreamPtr stream = svgd->stream;
 
   // Create path data
@@ -1719,13 +1927,12 @@ void svg_fill_stroke(SEXP path, int rule, const pGEcontext gc, pDevDesc dd) {
   bool tmp_rec_clip = svgd->is_recording_clip;
   svgd->is_recording_clip = true;
 
-  SEXP R_fcall = PROTECT(Rf_lang1(path));
-  Rf_eval(R_fcall, R_GlobalEnv);
-  UNPROTECT(1);
+  svg_eval_run(&s, path);
 
   svgd->is_recording_clip = tmp_rec_clip;
 
-  if (svgd->is_recording_clip) {
+  if (tmp_rec_clip) {
+    svg_eval_end(&s);
     return;
   }
 
@@ -1742,7 +1949,7 @@ void svg_fill_stroke(SEXP path, int rule, const pGEcontext gc, pDevDesc dd) {
   write_style_end(stream);
 
   (*stream) << " />\n";
-  stream->flush();
+  svg_eval_end(&s);
 }
 
 void svg_glyph(int n, int *glyphs, double *x, double *y, SEXP font, double size, int colour, double rot, pDevDesc dd) {
@@ -1759,6 +1966,34 @@ void svg_glyph(int n, int *glyphs, double *x, double *y, SEXP font, double size,
   SvgStreamPtr stream = svgd->stream;
   size *= svgd->scaling;
   bool no_outline = false;
+
+  // Set up font settings, including any variable font axis settings
+  FontSettings2 glyph_font = {};
+  std::strncpy(glyph_font.file, R_GE_glyphFontFile(font), PATH_MAX);
+  glyph_font.file[PATH_MAX] = '\0';
+  glyph_font.index = R_GE_glyphFontIndex(font);
+  std::vector<int> var_axes;
+  std::vector<int> var_coords;
+#if R_GE_version >= 17
+  int n_var = R_GE_glyphFontNumVar(font);
+  var_axes.reserve(n_var);
+  var_coords.reserve(n_var);
+  for (int i = 0; i < n_var; ++i) {
+    // Pack the axis name into a big-endian OpenType tag
+    std::string axis = R_GE_glyphFontVarAxis(font, i);
+    if (axis.size() < 4) {
+      axis.append(4 - axis.size(), ' ');
+    }
+    var_axes.push_back(
+      (int) (((uint32_t)(unsigned char)axis[0] << 24) | ((uint32_t)(unsigned char)axis[1] << 16) |
+             ((uint32_t)(unsigned char)axis[2] << 8) | (uint32_t)(unsigned char)axis[3])
+    );
+    var_coords.push_back((int) (R_GE_glyphFontVarValue(font, i) * 65536.0));
+  }
+  glyph_font.axes = var_axes.data();
+  glyph_font.coords = var_coords.data();
+  glyph_font.n_axes = n_var;
+#endif
 
   if (!svgd->is_recording_clip) {
     (*stream) << "<g class='glyphgroup'";
@@ -1778,11 +2013,10 @@ void svg_glyph(int n, int *glyphs, double *x, double *y, SEXP font, double size,
       mat_mult(transform, cos_rot, sin_rot, -sin_rot, cos_rot, 0.0, 0.0);
     }
     mat_mult(transform, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0);
-    std::string p = get_glyph_path(
+    std::string p = systemfonts::ver2::get_glyph_path(
       glyphs[i],
       transform,
-      R_GE_glyphFontFile(font),
-      R_GE_glyphFontIndex(font),
+      glyph_font,
       size,
       &no_outline
     );
@@ -1790,10 +2024,9 @@ void svg_glyph(int n, int *glyphs, double *x, double *y, SEXP font, double size,
     if (no_outline) {
       if (svgd->is_recording_clip) continue;
 
-      SEXP raster = PROTECT(get_glyph_raster(
+      SEXP raster = PROTECT(systemfonts::ver2::get_glyph_raster(
         glyphs[i],
-        R_GE_glyphFontFile(font),
-        R_GE_glyphFontIndex(font),
+        glyph_font,
         size,
         300.0,
         colour
@@ -1830,7 +2063,7 @@ void svg_glyph(int n, int *glyphs, double *x, double *y, SEXP font, double size,
       (*stream) << p;
 
       if (svgd->is_recording_clip) {
-        return;
+        continue;
       }
       // Finish path data
       (*stream) << "' />\n";
@@ -2013,6 +2246,8 @@ void makeDevice(SvgStreamPtr stream, std::string bg_, double width, double heigh
 
   int bg = R_GE_str2col(bg_.c_str());
 
+  check_font_api_version();
+
   R_GE_checkVersionOrDie(R_GE_version);
   R_CheckDeviceAvailable();
   BEGIN_SUSPEND_INTERRUPTS {
@@ -2043,7 +2278,7 @@ bool svglite_(std::string file, std::string bg, double width, double height,
 }
 
 [[cpp11::register]]
-cpp11::external_pointer<std::stringstream> svgstring_(cpp11::environment env, std::string bg,
+cpp11::external_pointer<SvgStreamString> svgstring_(cpp11::environment env, std::string bg,
                                          double width, double height, double pointsize,
                                          bool standalone, cpp11::list aliases,
                                          std::string webfonts, cpp11::strings id,
@@ -2055,18 +2290,11 @@ cpp11::external_pointer<std::stringstream> svgstring_(cpp11::environment env, st
 
   SvgStreamString* strstream = static_cast<SvgStreamString*>(stream.get());
 
-  return {strstream->string_src(), false};
+  return {strstream, false};
 }
 
 [[cpp11::register]]
-std::string get_svg_content(cpp11::external_pointer<std::stringstream> p) {
-  p->flush();
-  std::string svgstr = p->str();
-  // If the current SVG is empty, we also make the string empty
-  // Otherwise append "</svg>" to make it a valid SVG
-  if(!svgstr.empty()) {
-    svgstr.append("</g>\n</svg>");
-  }
-  return svgstr;
+std::string get_svg_content(cpp11::external_pointer<SvgStreamString> p) {
+  return p->get_content();
 }
 

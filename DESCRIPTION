@@ -1,6 +1,6 @@
 Package: svglite
 Title: An 'SVG' Graphics Device
-Version: 2.2.2
+Version: 2.3.0
 Authors@R: c(
     person("Hadley", "Wickham", , "hadley@posit.co", role = "aut"),
     person("Lionel", "Henry", , "lionel@posit.co", role = "aut"),
@@ -27,7 +27,7 @@ URL: https://svglite.r-lib.org, https://github.com/r-lib/svglite
 BugReports: https://github.com/r-lib/svglite/issues
 Depends: R (>= 4.1)
 Imports: base64enc, cli, lifecycle, rlang (>= 1.1.0), systemfonts (>=
-        1.3.0), textshaping (>= 0.3.0)
+        1.3.3), textshaping (>= 1.1.0)
 Suggests: covr, fontquiver (>= 0.2.0), htmltools, knitr, rmarkdown,
         testthat (>= 3.0.0), xml2 (>= 1.0.0)
 LinkingTo: cpp11, systemfonts, textshaping
@@ -37,10 +37,10 @@ Config/Needs/website: tidyverse/tidytemplate
 Config/testthat/edition: 3
 Config/usethis/last-upkeep: 2025-04-25
 Encoding: UTF-8
-RoxygenNote: 7.3.2
 SystemRequirements: libpng
+Config/roxygen2/version: 8.1.2
 NeedsCompilation: yes
-Packaged: 2025-10-20 15:57:25 UTC; thomas
+Packaged: 2026-12-10 09:46:28 UTC; thomas
 Author: Hadley Wickham [aut],
   Lionel Henry [aut],
   Thomas Lin Pedersen [cre, aut] (ORCID:
@@ -55,4 +55,4 @@ Author: Hadley Wickham [aut],
   Posit Software, PBC [cph, fnd] (ROR: <https://ror.org/03wc8by49>)
 Maintainer: Thomas Lin Pedersen <thomas.pedersen@posit.co>
 Repository: CRAN
-Date/Publication: 2025-10-21 16:10:02 UTC
+Date/Publication: 2026-12-10 10:40:02 UTC
